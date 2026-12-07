@@ -1,0 +1,4 @@
+streamlit
+ddgs
+python-dotenv
+requests
