@@ -2,3 +2,6 @@ streamlit
 ddgs
 python-dotenv
 requests
+langchain
+langchain-core
+langchain-openai
