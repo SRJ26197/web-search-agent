@@ -3,6 +3,7 @@ import logging
 import os
 import re
 from urllib.parse import urlparse, urlsplit, urlunsplit
+from ddgs.exceptions import DDGSException
 
 from ddgs import DDGS
 from langchain_openai import ChatOpenAI
@@ -83,70 +84,103 @@ def response_to_text(response) -> str:
 # Web search
 # --------------------------------------------------
 
-def search_web(query: str, max_results: int = 5) -> list:
-    """
-    Search the web and return normalized source information.
 
-    An empty list means the search completed successfully
-    but no results were found. WebSearchError means the
-    search provider failed.
-    """
+def search_web(query: str, max_results: int = 5) -> list[dict]:
+    """Search the web using DDGS with fallback backends."""
 
-    if not isinstance(query, str) or not query.strip():
+    if not query or not query.strip():
         raise ValueError("Search query cannot be empty.")
 
     if not isinstance(max_results, int) or max_results < 1:
         raise ValueError("max_results must be a positive integer.")
 
-    try:
-        logger.info("Starting web search.")
+    query = query.strip()
 
-        results = list(
-            DDGS(timeout=15).text(
-                query.strip(),
+    search_attempts = [
+        {"backend": "auto", "timeout": 15},
+        {"backend": "google,yahoo,bing", "timeout": 10},
+    ]
+
+    collected_results = {}
+
+    for attempt in search_attempts:
+        backend = attempt["backend"]
+        timeout = attempt["timeout"]
+
+        try:
+            logger.info(
+                "Starting DDGS search using backend: %s",
+                backend
+            )
+
+            raw_results = DDGS(timeout=timeout).text(
+                query,
                 max_results=max_results,
+                backend=backend,
+                region="in-en",
             )
-        )
 
-        if not results:
-            logger.info(
-                "Search completed successfully, but no results were found."
-            )
-            return []
+            for result in raw_results or []:
+                url = result.get("href", "").strip()
+                title = result.get("title", "").strip()
 
-        normalized_results = []
+                if not url or not title:
+                    continue
 
-        for result in results:
-            url = (result.get("href") or "").strip()
-            parsed_url = urlparse(url)
+                parsed_url = urlparse(url)
 
-            normalized_results.append(
-                {
-                    "title": result.get("title") or "Untitled",
+                if parsed_url.scheme not in ("http", "https"):
+                    continue
+
+                if not parsed_url.hostname:
+                    continue
+
+                # Use URL as the deduplication key.
+                if url in collected_results:
+                    continue
+
+                collected_results[url] = {
+                    "title": title,
                     "url": url,
-                    "domain": parsed_url.hostname or "",
-                    "snippet": result.get("body") or "",
+                    "domain": parsed_url.hostname,
+                    "snippet": result.get("body", "").strip(),
                 }
-            )
 
             logger.info(
-                "DDGS SOURCE: title=%s | href=%s",
-                result.get("title"),
-                url,
+                "Backend %s returned %d usable results.",
+                backend,
+                len(collected_results),
             )
 
-        logger.info("Found %s search results.", len(normalized_results))
-        return normalized_results
+            if len(collected_results) >= max_results:
+                break
 
-    except Exception as error:
-        logger.exception(
-            "Web search failed (%s).",
-            type(error).__name__,
+        except DDGSException as exc:
+            logger.warning(
+                "DDGS backend %s failed: %s",
+                backend,
+                exc,
+            )
+
+        except Exception:
+            logger.exception(
+                "Unexpected error during search with backend %s.",
+                backend,
+            )
+
+    results = list(collected_results.values())[:max_results]
+
+    if not results:
+        logger.error(
+            "All DDGS search attempts failed or returned no usable results."
         )
         raise WebSearchError(
-            "The web search service is temporarily unavailable. "
-            "Please try again in a moment."
-        ) from error
+            "Search providers are temporarily unavailable. Please try again."
+        )
+
+    logger.info("Web search completed with %d results.", len(results))
+
+    return results
 
 
 # --------------------------------------------------
