@@ -85,13 +85,107 @@ def response_to_text(response) -> str:
 # --------------------------------------------------
 
 
+# --------------------------------------------------
+# Search query optimization
+# --------------------------------------------------
+
+SEARCH_QUERY_PROMPT = """
+You are a search query optimizer for a strict web search application.
+
+Your ONLY task is to convert the user's question into an effective
+web search query.
+
+STRICT RULES:
+
+1. Preserve the exact intent of the user's question.
+2. Preserve important names, brands, products, locations and entities.
+3. Preserve numerical constraints such as budgets, dates, quantities
+   and age ranges.
+4. Preserve important qualifiers such as latest, cheapest, safest,
+   official, comparison and research.
+5. Remove unnecessary conversational wording.
+6. Use concise search-engine-friendly keywords.
+7. Do not introduce assumptions or information absent from the question.
+8. Do not answer the question.
+9. Do not explain your changes.
+10. Do not generate creative content.
+11. Do not add a year, location or other constraint unless it is
+    explicitly stated or essential to preserve the user's intent.
+12. Return ONLY the optimized search query.
+
+The application is strictly a web search and research agent.
+"""
+
+
+def generate_search_query(question: str) -> str:
+    """
+    Convert a natural-language question into a concise search query.
+
+    If optimization fails, safely fall back to the original question.
+    This function must never generate an answer.
+    """
+
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Question cannot be empty.")
+
+    original_question = question.strip()
+
+    try:
+        llm = build_web_search_agent()
+
+        response = llm.invoke(
+            [
+                ("system", SEARCH_QUERY_PROMPT),
+                (
+                    "human",
+                    f"Convert this question into a web search query:\n"
+                    f"{original_question}"
+                ),
+            ]
+        )
+
+        optimized_query = response_to_text(response)
+
+        # Remove surrounding quotation marks and whitespace.
+        optimized_query = optimized_query.strip().strip('"').strip("'")
+        optimized_query = " ".join(optimized_query.split())
+
+        # Reject empty or excessively long model output.
+        if (
+            not optimized_query
+            or len(optimized_query) > 300
+            or "\n" in optimized_query
+        ):
+            logger.warning(
+                "Invalid optimized query. Using original question."
+            )
+            return original_question
+
+        logger.info(
+            "Search query optimized: %s",
+            optimized_query,
+        )
+
+        return optimized_query
+
+    except Exception as error:
+        logger.warning(
+            "Query optimization failed (%s). Using original question.",
+            type(error).__name__,
+        )
+
+        return original_question
+
+
 def search_web(query: str, max_results: int = 5) -> list[dict]:
-    """Search the web using DDGS with fallback backends."""
+    """Search using DDGS. Use fallback only if primary search fails
+    or returns no usable results. Never merge separate backend batches.
+    """
 
     if not query or not query.strip():
         raise ValueError("Search query cannot be empty.")
 
-    if not isinstance(max_results, int) or max_results < 1:
+    if not isinstance(max_results, int) or isinstance(max_results, bool) or max_results < 1:
         raise ValueError("max_results must be a positive integer.")
 
     query = query.strip()
@@ -101,24 +195,25 @@ def search_web(query: str, max_results: int = 5) -> list[dict]:
         {"backend": "google,yahoo,bing", "timeout": 10},
     ]
 
-    collected_results = {}
-
-    for attempt in search_attempts:
+    for attempt_number, attempt in enumerate(search_attempts, start=1):
         backend = attempt["backend"]
-        timeout = attempt["timeout"]
 
         try:
             logger.info(
-                "Starting DDGS search using backend: %s",
-                backend
+                "Starting DDGS search attempt %d using backend: %s",
+                attempt_number,
+                backend,
             )
 
-            raw_results = DDGS(timeout=timeout).text(
+            raw_results = DDGS(timeout=attempt["timeout"]).text(
                 query,
                 max_results=max_results,
                 backend=backend,
                 region="in-en",
             )
+
+            results = []
+            seen_urls = set()
 
             for result in raw_results or []:
                 url = result.get("href", "").strip()
@@ -129,58 +224,73 @@ def search_web(query: str, max_results: int = 5) -> list[dict]:
 
                 parsed_url = urlparse(url)
 
-                if parsed_url.scheme not in ("http", "https"):
+                if (
+                    parsed_url.scheme not in ("http", "https")
+                    or not parsed_url.hostname
+                    or parsed_url.username
+                    or parsed_url.password
+                ):
                     continue
 
-                if not parsed_url.hostname:
+                # Avoid duplicate URLs while preserving provider ranking.
+                normalized_url = urlunsplit((
+                    parsed_url.scheme.lower(),
+                    parsed_url.netloc.lower(),
+                    parsed_url.path.rstrip("/") or "/",
+                    parsed_url.query,
+                    "",
+                ))
+
+                if normalized_url in seen_urls:
                     continue
 
-                # Use URL as the deduplication key.
-                if url in collected_results:
-                    continue
+                seen_urls.add(normalized_url)
 
-                collected_results[url] = {
+                results.append({
                     "title": title,
                     "url": url,
                     "domain": parsed_url.hostname,
                     "snippet": result.get("body", "").strip(),
-                }
+                })
 
-            logger.info(
-                "Backend %s returned %d usable results.",
+                if len(results) >= max_results:
+                    break
+
+            if results:
+                logger.info(
+                    "Backend %s returned %d usable results.",
+                    backend,
+                    len(results),
+                )
+
+                # Return primary results immediately.
+                # Do not append results from another backend.
+                return results
+
+            logger.warning(
+                "Backend %s returned no usable results.",
                 backend,
-                len(collected_results),
             )
-
-            if len(collected_results) >= max_results:
-                break
 
         except DDGSException as exc:
             logger.warning(
                 "DDGS backend %s failed: %s",
                 backend,
-                exc,
+                type(exc).__name__,
             )
 
-        except Exception:
+        except Exception as exc:
             logger.exception(
-                "Unexpected error during search with backend %s.",
+                "Unexpected search error with backend %s: %s",
                 backend,
+                type(exc).__name__,
             )
 
-    results = list(collected_results.values())[:max_results]
+    logger.error("All DDGS search attempts failed.")
 
-    if not results:
-        logger.error(
-            "All DDGS search attempts failed or returned no usable results."
-        )
-        raise WebSearchError(
-            "Search providers are temporarily unavailable. Please try again."
-        )
-
-    logger.info("Web search completed with %d results.", len(results))
-
-    return results
+    raise WebSearchError(
+        "Search providers are temporarily unavailable. Please try again."
+    )
 
 
 # --------------------------------------------------
@@ -565,10 +675,13 @@ def ask_web_search_agent(question: str) -> dict:
             "results": [],
         }
 
-    # STEP 3: Search the web.
-    search_results = search_web(question)
+    # STEP 3: Optimize the search query.
+    search_query = generate_search_query(question)
 
-    # STEP 4: Handle a successful search with no results.
+    # STEP 4: Search the web using the optimized query.
+    search_results = search_web(search_query)
+
+    # STEP 5: Handle a successful search with no results.
     if not search_results:
         return {
             "answer": (
