@@ -680,7 +680,18 @@ def ask_web_search_agent(question: str) -> dict:
 
     # STEP 4: Search the web using the optimized query.
     search_results = search_web(search_query)
+    logger.info("===== RAW SEARCH RESULTS START =====")
 
+    for index, result in enumerate(search_results, start=1):
+        logger.info(
+            "RESULT %s | TITLE: %s | URL: %s | SNIPPET: %s",
+            index,
+            result.get("title"),
+            result.get("url"),
+            result.get("snippet")
+        )
+
+    logger.info("===== RAW SEARCH RESULTS END =====")
     # STEP 5: Handle a successful search with no results.
     if not search_results:
         return {
